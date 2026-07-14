@@ -11,11 +11,13 @@ from .analysis.cuts import (
     repeated_speech_candidates,
     short_meaningless_candidates,
     silence_candidates,
+    source_repetition_profile,
 )
 from .analysis.acoustic import acoustic_filler_candidates
 from .artifacts import ArtifactManifest
 from .audio.breath import detect_breath_ranges
 from .audio.features import AudioFeatureSummary, measure_noise_floor
+from .claude_assets import write_claude_workspace
 from .ffmpeg_tools import detect_silence, extract_audio_for_stt, make_clean_wav
 from .exports.edit_diff import summarize_edit_diff, write_edit_diff
 from .exports.review import summarize_cut_review
@@ -24,10 +26,11 @@ from .io_json import read_json, write_json
 from .media_probe import MediaInfo, probe_media
 from .paths import ensure_inside, media_stem, safe_output_component, short_path_hash
 from .premiere.fcp7 import build_fcp7_xml
+from .premiere.xml_validation import validate_fcp7_xml_pathurls, validation_error_message
 from .reports.html import write_report
 from .runtime import RuntimeContext, RuntimeErrorWithHint
 from .stt.base import TranscriptResult, transcript_result_from_dict
-from .stt.transformers_whisper import SttRuntimeError, TransformersWhisperBackend
+from .stt.transformers_whisper import MAX_NEW_TOKENS, RETRY_CHUNK_SECONDS, SttRuntimeError, TransformersWhisperBackend
 from .subtitles.ass import write_ass
 from .subtitles.srt import group_words, polish_cues, write_srt
 from .subtitles.vtt import write_vtt
@@ -87,6 +90,10 @@ class PipelineArtifacts:
     cut_review_json: Path | None = None
     rejected_xml: Path | None = None
     audio_loudness_json: Path | None = None
+    claude_context_json: Path | None = None
+    claude_context_md: Path | None = None
+    claude_cut_result_md: Path | None = None
+    claude_handoff_md: Path | None = None
     manifest_json: Path | None = None
 
 
@@ -179,6 +186,10 @@ class WindowsEditPipeline:
             "edit_diff_md": expected_path(f"{layout.stem}_edit_diff.md"),
             "cut_review_json": expected_path(f"{layout.stem}_cut_review.json"),
             "rejected_xml": expected_path(f"{layout.stem}_rejected.xml"),
+            "claude_context_json": expected_path(f"_workspace/{layout.stem}/00_claude_context.json"),
+            "claude_context_md": expected_path(f"_workspace/{layout.stem}/00_claude_context.md"),
+            "claude_cut_result_md": expected_path(f"_workspace/{layout.stem}/30_cut_result.md"),
+            "claude_handoff_md": expected_path(f"_workspace/{layout.stem}/99_director_handoff.md"),
             "manifest_json": expected_path(f"{layout.stem}_manifest.json"),
         }
         if options.clean_wav:
@@ -272,7 +283,14 @@ class WindowsEditPipeline:
         if transcript_json and transcript_json.exists():
             words = limit_words(load_transcript_words(transcript_json), analysis_duration)
             policy = preset.get("policy", {})
-            candidates += repeated_speech_candidates(words, float(cut_cfg["repeat_gap"]), float(cut_cfg["word_pad"]))
+            repetition_profile = source_repetition_profile(words, analysis_duration)
+            audio_analysis["source_type_gate"] = repetition_profile
+            candidates += repeated_speech_candidates(
+                words,
+                float(cut_cfg["repeat_gap"]),
+                float(cut_cfg["word_pad"]),
+                protect_auto_delete=bool(repetition_profile.get("music_like")),
+            )
             candidates += false_start_candidates(
                 words,
                 float(cut_cfg["repeat_gap"]),
@@ -307,10 +325,12 @@ class WindowsEditPipeline:
                     )
                     for item in breath_ranges
                 ]
-                audio_analysis = {
-                    "noise_floor": noise.to_dict(),
-                    "breath_ranges": [item.__dict__ for item in breath_ranges],
-                }
+                audio_analysis.update(
+                    {
+                        "noise_floor": noise.to_dict(),
+                        "breath_ranges": [item.__dict__ for item in breath_ranges],
+                    }
+                )
         candidates = dedupe_candidates(apply_preset_policy(candidates, preset_name, preset))
         out = layout.output_path(self.context, f"{layout.stem}_cut_candidates.json")
         write_json(
@@ -432,6 +452,9 @@ class WindowsEditPipeline:
             encoding="utf-8",
             newline="\n",
         )
+        xml_validation = validate_fcp7_xml_pathurls(xml_path, expected_media=media.path, expected_clean_audio=clean_wav_path)
+        if not xml_validation["ok"]:
+            raise RuntimeErrorWithHint(validation_error_message(xml_validation))
         review_summary = summarize_cut_review(candidates, deletions, mapper.keeps, timeline_duration)
         if extra_exports:
             cut_review_json = layout.output_path(self.context, f"{layout.stem}_cut_review.json")
@@ -443,6 +466,9 @@ class WindowsEditPipeline:
                     encoding="utf-8",
                     newline="\n",
                 )
+                rejected_validation = validate_fcp7_xml_pathurls(rejected_xml_path, expected_media=media.path)
+                if not rejected_validation["ok"]:
+                    raise RuntimeErrorWithHint(validation_error_message(rejected_validation))
         report_path = layout.output_path(self.context, f"{layout.stem}_report.html")
         write_report(
             report_path,
@@ -528,6 +554,7 @@ class WindowsEditPipeline:
             "segments": len(result.segments),
             "validation_issues": result.validation_issues,
             "warnings": result.warnings,
+            "truncation": result.diagnostics.get("truncation", {}),
         }
         _media, candidates, candidates_json = self.analyze_cuts(
             options.input_path,
@@ -560,6 +587,25 @@ class WindowsEditPipeline:
         )
         for key, path in exported.__dict__.items():
             manifest.add(key, path)
+        claude_workspace = self.context.paths.output_path("_workspace", layout.stem, ".placeholder").parent
+        claude_files = write_claude_workspace(
+            self.context.claude,
+            claude_workspace,
+            input_path=str(options.input_path),
+            preset=options.preset_name,
+            mode=manifest.mode,
+            command=options.command or [],
+            files=manifest.files.copy(),
+            metadata=manifest.metadata.copy(),
+        )
+        for key, path in claude_files.items():
+            manifest.add(key, path)
+        manifest.metadata["claude"]["workspace"] = {
+            "dir": str(claude_workspace),
+            "context": str(claude_files["claude_context_md"]),
+            "cut_result": str(claude_files["claude_cut_result_md"]),
+            "handoff": str(claude_files["claude_handoff_md"]),
+        }
         manifest_path = layout.output_path(self.context, f"{layout.stem}_manifest.json")
         manifest.write(manifest_path)
         return PipelineArtifacts(
@@ -583,6 +629,10 @@ class WindowsEditPipeline:
             cut_review_json=exported.cut_review_json,
             rejected_xml=exported.rejected_xml,
             audio_loudness_json=exported.audio_loudness_json,
+            claude_context_json=claude_files["claude_context_json"],
+            claude_context_md=claude_files["claude_context_md"],
+            claude_cut_result_md=claude_files["claude_cut_result_md"],
+            claude_handoff_md=claude_files["claude_handoff_md"],
             manifest_json=manifest_path,
         )
 
@@ -682,6 +732,8 @@ def transcript_cache_metadata(options: PipelineOptions, transcribe_limit: float 
         "model": options.model,
         "language": options.language,
         "stt_chunk_seconds": options.stt_chunk_seconds,
+        "stt_max_new_tokens": MAX_NEW_TOKENS,
+        "stt_retry_chunk_seconds": RETRY_CHUNK_SECONDS,
         "initial_prompt": KOREAN_VERBATIM_PROMPT,
         "condition_on_previous_text": True,
         "transcription_limit_seconds": transcribe_limit,

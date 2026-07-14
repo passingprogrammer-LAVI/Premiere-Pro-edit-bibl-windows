@@ -53,13 +53,14 @@ GPU가 RTX 5070 Ti 16GB보다 낮아도 설치를 강제로 막지는 않습니�
 - switch interval 기반 자동 카메라 전환 XML
 - Premiere XML/SRT import 및 선택적 export JSX 생성
 - Premiere Pro 실행기 진입점
-- `.claude` agent/skill 자산 인식 및 manifest 기록
+- `.claude` agent/skill 본문 인식, Claude Code용 workspace 브리핑/컷결과/핸드오프 자동 생성
 
 부분 구현 또는 검토용 구현:
 
 - 음향 기반 필러 감지는 standard/conservative에서는 review 후보이고, aggressive에서는 자동 삭제 후보입니다.
 - 문장 끝 보호는 자동 삭제 후보 전체의 단어 경계에 적용됩니다.
 - standard/conservative의 false-start와 필러 후보는 보수적으로 review 중심이고, aggressive에서는 원본처럼 자동 삭제 정책을 적용합니다.
+- 긴 무음과 반복 발화 자동삭제는 프리셋의 `policy.auto_delete_reasons`로 제어됩니다. 노래/음악처럼 STT 단어 밀도가 낮고 특정 토큰 반복이 큰 소스는 반복어 컷을 자동 삭제하지 않고 review로 남깁니다.
 - shorts MP4 렌더는 선택 기능이며 NVENC/FFmpeg 환경에 좌우됩니다.
 - 자동 카메라 전환은 keep range를 일정 간격으로 나누는 보수적 round-robin 휴리스틱입니다.
 - Premiere 자동 렌더링은 JSX 스크립트/실행기 제공 범위이며 Premiere 내부 실행 결과는 수동 검증이 필요합니다.
@@ -82,11 +83,12 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 - Windows Python launcher `py`
 - Python 3.12 64-bit
-- 기존 `.venv` Python 정보
+- 기존 `.venv` Python 버전/64-bit 여부
 - FFmpeg/FFprobe PATH
 - NVIDIA GPU와 VRAM 정보
 - CUDA PyTorch cu128 패키지
 - `constraints-windows-cu128.txt` 기반 Windows 의존성
+- 설치 마지막의 `doctor --strict` 필수 조건
 
 수동 설치:
 
@@ -102,7 +104,13 @@ py -3.12 -m venv .venv
 
 ```powershell
 .\.venv\Scripts\python.exe -B -m bibl_windows.cli doctor
+.\.venv\Scripts\python.exe -B -m bibl_windows.cli doctor --strict
 ```
+
+`doctor`는 진단 정보를 출력하고 호환성을 위해 가능한 한 종료 코드 0을 유지합니다.
+`doctor --strict`는 `ffmpeg.exe`, `ffprobe.exe`, PyTorch import, CUDA 사용 가능 여부가
+빠져 있으면 설치 실패로 간주합니다. GPU가 RTX 5070 Ti보다 낮은 것은 실패가 아니라
+경고/권장 사양 문제로만 취급합니다.
 
 ## FFmpeg 설치
 
@@ -182,8 +190,29 @@ dry-run:
 - `*_cut_audio.wav`: 기본 생성되는 정리 WAV
 - `*_audio_loudness.json`: 원본/clean WAV loudnorm 측정값
 - `*_manifest.json`: 실행 메타데이터
+- `_workspace\<base>\00_claude_context.json/.md`: Claude Code agent/skill 브리핑과 실제 산출물 맵
+- `_workspace\<base>\30_cut_result.md`: 컷편집가 검수용 결과 요약
+- `_workspace\<base>\99_director_handoff.md`: Premiere 수동 검증과 후속 agent 작업용 핸드오프 초안
 
 서로 다른 폴더의 같은 파일명 입력이 기존 manifest와 충돌하면, 기본 산출물 이름 뒤에 짧은 경로 해시가 붙습니다.
+
+## Claude Code 연동
+
+원본 프로젝트는 `.claude/agents`와 `.claude/skills`를 Claude Code 편집팀의 작업 지침으로 사용합니다. Windows 포팅본도 같은 구조를 유지하되, macOS `engine/*.py` 명령 대신 `bibl_windows` CLI와 현재 Windows 산출물명을 기준으로 동작하도록 정리했습니다.
+
+파이프라인을 실행하면 `output\_workspace\<base>\` 아래에 Claude가 바로 읽을 수 있는 파일을 만듭니다.
+
+- `00_claude_context.md`: 입력 영상, 실행 옵션, 생성 파일, agent/skill 목록, 다음 작업 순서
+- `30_cut_result.md`: STT/컷 후보/검수 대상 파일 요약
+- `99_director_handoff.md`: Premiere import 파일과 수동 검증 체크리스트
+
+`.claude` 자산 자체를 확인하려면:
+
+```powershell
+.\.venv\Scripts\python.exe -B -m bibl_windows.cli claude --full --include-body --output .\output\claude_assets.json
+```
+
+`--include-body`는 agent/skill Markdown 본문까지 JSON에 포함합니다. 일반 상태 확인이나 doctor에서는 요약만 사용합니다.
 
 ## Premiere Pro에서 불러오기
 
@@ -194,7 +223,28 @@ dry-run:
 5. XML의 media path가 원본 영상을 가리키는지 확인합니다.
 6. 컷과 자막을 수동 검토한 뒤 Premiere에서 최종 렌더링합니다.
 
-네트워크 UNC 경로는 `file://NAS/share/...` URI로 생성됩니다. Premiere 환경에서 UNC import가 불안정하면 네트워크 공유를 드라이브 문자로 매핑한 뒤 실행하세요.
+로컬 드라이브 경로는 Premiere Pro 2024에서 수동 검증된 FCP7 형식인 `file:C:/Videos/clip.mp4`로 생성됩니다.
+표준 `file:///C:/...` URI는 Premiere가 `\\C:\...` 형태의 깨진 경로로 해석할 수 있어 기본값으로 쓰지 않습니다.
+네트워크 UNC 경로는 `file://NAS/share/...` 형식으로 생성됩니다. Premiere 환경에서 UNC import가 불안정하면 네트워크 공유를 드라이브 문자로 매핑한 뒤 실행하세요.
+
+XML import 시 Premiere Pro가 미디어 연결 창을 띄우면 먼저 XML의 pathurl이 실제 파일로 복원되는지 검사합니다.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m bibl_windows.cli validate-xml ".\output\my_video_cut.xml" --media ".\input\my_video.mp4" --clean-audio ".\output\my_video_cut_audio.wav"
+```
+
+경로 인코딩/URI 형식을 비교하려면 같은 영상의 1초짜리 최소 재현 XML을 여러 변형으로 생성합니다.
+
+```powershell
+.\.venv\Scripts\python.exe -B -m bibl_windows.cli premiere-path-tests ".\input\my_video.mp4"
+```
+
+생성되는 `*_literal_path_test.xml`, `*_encoded_path_test.xml`, `*_legacy_drive_literal_path_test.xml`,
+`*_legacy_drive_encoded_path_test.xml`, `*_localhost_literal_path_test.xml`, `*_localhost_encoded_path_test.xml`,
+`*_localhost_colon_encoded_path_test.xml`을 Premiere Pro에 각각 import해서 어느 쪽이 자동 연결되는지 확인합니다.
+`*_literal_path_test.xml`은 기본 정책인 `file:C:/...` 리터럴 경로를 사용합니다. 나머지는 표준 URI,
+`file://C:/...`, `file://localhost/...` 회귀 비교용입니다. 자동 테스트는 파일 존재와 URI 복원까지 검증하지만
+Premiere GUI import 성공은 수동 검증 항목입니다.
 
 ## 추가 명령
 
@@ -246,6 +296,8 @@ Premiere 실행:
 .\.venv\Scripts\python.exe -B -m bibl_windows.cli premiere-launch --script ".\output\my_video_premiere_import.jsx"
 ```
 
+Windows용 Premiere Pro는 After Effects의 `-r script.jsx` 같은 명령줄 JSX 자동 실행 스위치를 지원하지 않습니다. 따라서 `premiere-launch --script`는 스크립트 파일 존재 여부를 확인하고 Premiere만 실행한 뒤 수동 실행 안내를 출력합니다. 새 프로젝트를 만든 뒤 `File > Import`로 `*_cut.xml`과 자막을 직접 가져오거나, 사용 중인 Premiere 버전에 스크립트 실행 메뉴가 있으면 생성된 JSX를 Premiere 내부에서 실행하세요.
+
 폴더 일괄 처리:
 
 ```powershell
@@ -260,13 +312,13 @@ powershell -ExecutionPolicy Bypass -File .\batch.ps1 -InputDirectory ".\input" -
 .\.venv\Scripts\python.exe -B -m pytest -q
 ```
 
-현재 테스트에는 Windows URI, 한글/공백/특수문자 경로, UNC URI, output collision, 전체 pipeline limit 전달, aggressive 자동 삭제 정책, 기본 clean WAV/natural, STT prompt/timestamp 처리, transcript cache, rejected XML/review JSON, CLI 오류 메시지, FCP7 XML 파싱, mocked STT E2E가 포함됩니다.
+현재 테스트에는 Windows URI, 한글/공백/특수문자 경로, UNC URI, FCP7 XML pathurl 복원/파일 존재 검증, output collision, 전체 pipeline limit 전달, aggressive 자동 삭제 정책, 기본 clean WAV/natural, STT prompt/timestamp 처리, transcript cache, rejected XML/review JSON, CLI 오류 메시지, FCP7 XML 파싱, mocked STT E2E가 포함됩니다.
 
 ## 알려진 제한
 
 - Premiere Pro GUI import와 최종 렌더링은 수동 검증이 필요합니다.
 - XML/SRT 생성은 자동 테스트하지만 Premiere 내부 해석 결과까지 자동 보장하지는 않습니다.
 - 자동 카메라 전환은 휴리스틱 기반이므로 컷마다 사람이 최종 확인해야 합니다.
-- Premiere 자동 렌더링은 JSX 생성/실행기까지 제공하며, 실제 Adobe Premiere Pro/Media Encoder 동작은 설치 버전과 preset에 따라 수동 검증해야 합니다.
+- Premiere 자동 렌더링은 JSX 생성까지 제공합니다. Windows Premiere Pro는 명령줄 JSX 자동 실행을 지원하지 않아 `premiere-launch --script`는 Premiere만 열고 수동 실행 안내를 출력합니다.
 - STT 정확도와 컷 품질은 영상 음질, 배경음악, 발화 스타일에 따라 달라집니다.
 - source video는 수정하지 않습니다. 모든 산출물은 `output` 아래에 생성됩니다.
